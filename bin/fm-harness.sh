@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Detect the agent harness this process tree runs on.
-# Usage: fm-harness.sh                  print own harness: claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy|devin|commandcode|polytoken|cortex|kiro|unknown
+# Usage: fm-harness.sh                  print own harness: claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy|devin|commandcode|polytoken|cortex|kiro|hermes|unknown
 #        fm-harness.sh crew             print the effective CREWMATE harness
 #                                        (config/crew-harness; "default" resolves to own)
 #        fm-harness.sh secondmate [id]  print the harness the PRIMARY uses to launch
@@ -79,11 +79,24 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 . "$SCRIPT_DIR/fm-cursor-lib.sh"
 # shellcheck source=bin/fm-gemini-lib.sh
 . "$SCRIPT_DIR/fm-gemini-lib.sh"
+# shellcheck source=bin/fm-hermes-process-lib.sh
+. "${SCRIPT_DIR:-/}/fm-hermes-process-lib.sh"
+# shellcheck source=bin/fm-omp-process-lib.sh
+. "${SCRIPT_DIR:-/}/fm-omp-process-lib.sh"
+
+# Keep the parent walks in sync with fm_harness_ancestry_pids in
+# bin/fm-session-lock-lib.sh. Otherwise the deeply nested Codex SessionStart
+# probes can miss the native process while the session lock still names it.
+# See docs/verification/runtime-backends.md for measured hook depths.
+HARNESS_ANCESTRY_HOPS=16
 
 # Print the harness named by a verified environment marker, or nothing when no
 # marker is present. Markers only report what the environment CLAIMS; detect_own
 # decides whether that claim survives contradicting ancestry.
 harness_marker() {
+  if [ "${FM_HERMES_HARNESS:-}" = hermes ] && [ "$(harness_ancestry | awk '{print $2}')" = hermes ]; then
+    echo hermes; return
+  fi
   # Cursor is tested BEFORE claude, deliberately. cursor-agent does NOT clear an
   # inherited CLAUDECODE, so a cursor session started by hand from a claude
   # primary carries BOTH markers and whichever is tested first wins. This
@@ -158,13 +171,17 @@ harness_marker() {
   return 0
 }
 
-# True when an exact `omp` executable or bun script entry sits within eight
-# parents of this one. Reuse the ancestry verdict so the marker precedence above
-# demands the same structural process evidence before trusting FM_OMP_HARNESS.
+# True when an omp process sits within the walk's reach of this one. The same
+# identity as the ancestry walk below (bin/fm-omp-process-lib.sh), kept separate
+# so the marker precedence above can demand real process evidence before
+# trusting FM_OMP_HARNESS.
 ancestry_names_omp() {
-  local pid=$$
-  for _ in 1 2 3 4 5 6 7 8; do
-    [ "$(harness_process_verdict "$pid")" = "comm omp" ] && return 0
+  local pid=$$ comm args hop=0
+  while [ "$hop" -lt "$HARNESS_ANCESTRY_HOPS" ]; do
+    hop=$((hop + 1))
+    comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 1
+    args=$(ps -o args= -p "$pid" 2>/dev/null) || args=
+    fm_omp_process_matches "$comm" "$args" && return 0
     pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
     [ -n "$pid" ] && [ "$pid" -gt 1 ] || return 1
   done
@@ -173,14 +190,14 @@ ancestry_names_omp() {
 
 # Print "<strength> <harness>" when one process identifies a harness, or nothing.
 # Strength records how the match was made:
-#   comm - the ancestor's executable name or exact bun script entry identifies
-#          the harness. This structural program identity outranks a marker.
+#   comm - the ancestor's own executable name identifies the harness. This is a
+#          structural fact about the running program, so it outranks a marker.
 #   args - a bare interpreter matched only because a harness name appears in the
 #          script path it was handed. This is the weakest inference in this file
 #          (any node process holding a harness-shaped path matches it), so it is
 #          used only when no marker is present.
 harness_process_verdict() {  # <pid>
-  local pid=$1 comm args argv0 script
+  local pid=$1 comm args argv0
   comm=$(ps -o comm= -p "$pid" 2>/dev/null) || return 0
   argv0=$(fm_cursor_argv0_for_pid "$pid" "$comm" 2>/dev/null || true)
   if fm_cursor_process_matches "$comm" '' "$argv0"; then
@@ -189,6 +206,20 @@ harness_process_verdict() {  # <pid>
   fi
   if fm_gemini_path_is_gemini "$comm"; then
     echo "comm gemini"
+    return
+  fi
+  args=$(ps -o args= -p "$pid" 2>/dev/null) || args=
+  if fm_hermes_process_matches "$args" "$pid"; then
+    echo "comm hermes"
+    return
+  fi
+  # omp, compiled binary or bun package (bin/fm-omp-process-lib.sh owns both
+  # shapes). It sits above the node*|python* interpreter fallback deliberately:
+  # the optional claude-bridge extension runs a nested executable literally
+  # named `claude` with its own node child, and that fallback's *claude* args
+  # glob would otherwise claim it if that subtree were ever walked.
+  if fm_omp_process_matches "$comm" "$args"; then
+    echo "comm omp"
     return
   fi
   case "$(basename -- "$comm")" in
@@ -222,19 +253,15 @@ harness_process_verdict() {  # <pid>
     # is why detect_own keeps a marker that agrees on the family.
     pi-signed) echo "comm pi"; return ;;
     pi) echo "comm pi"; return ;;
-    # omp can be a Bun-compiled binary named exactly `omp` (verified, 18.1.11)
-    # or a bun-hosted script entry (the bun arm below). Anchored, never *omp*,
-    # so ompd, comp, and similar unrelated commands are not this harness.
-    omp) echo "comm omp"; return ;;
-    # agy (Antigravity CLI) is a Go-compiled single binary whose process name
-    # is exactly `agy` (verified, agy 1.2.0: `ps -o comm=` reports agy and
-    # Herdr's process-info reports name agy with argv[0] agy). Anchored, never
-    # *agy*, so unrelated commands cannot be misread as this harness. agy
-    # publishes no harness-identity marker of its own (a live 1.2.0 TUI
+    # agy (Antigravity CLI) has used the exact process names `agy` and
+    # `antigravity` (verified, agy 1.5.20: the Homebrew wrapper launches a
+    # process named antigravity). Anchored, never *agy* or *antigravity*, so
+    # unrelated commands cannot be misread as this harness. agy
+    # publishes no harness-identity marker of its own (a live TUI
     # carries no AGY_* or ANTIGRAVITY_* variable; AGENT=1 seen there is an
     # inherited launcher value, not an agy identity), so like muse it is
     # detected by ancestry alone.
-    agy) echo "comm agy"; return ;;
+    agy|antigravity) echo "comm agy"; return ;;
     # polytoken (Polytoken CLI) is a daemon-plus-TUI whose per-session daemon
     # process name is exactly `polytoken` (verified live on 0.8.19: a TUI
     # session's daemon runs as comm `polytoken` at ppid 1, and a shell tool
@@ -255,6 +282,7 @@ harness_process_verdict() {  # <pid>
     # marker a parent harness could not also carry, so like devin it is
     # detected by anchored ancestry alone.
     cortex) echo "comm cortex"; return ;;
+    hermes) echo "comm hermes"; return ;;
     # Command Code runs as a node bundle that sets its own process title, so
     # the kernel process name is exactly `command-code` (verified, Command Code
     # 1.74.1: comm=command-code and the rewritten argv is the same word).
@@ -272,18 +300,6 @@ harness_process_verdict() {  # <pid>
     # crewmate/scout adapter only and is never a primary or secondmate, so
     # this arm only lets a kiro crewmate identify its own harness.
     kiro-cli) echo "comm kiro"; return ;;
-    bun)
-      # Only argv[1] identifies the entry script. Later arguments can name a
-      # different harness in a model id such as anthropic/claude-opus-5-5.
-      args=$(ps -o args= -p "$pid" 2>/dev/null)
-      script=${args#* }
-      script=${script%% *}
-      if [ "$script" != "$args" ]; then
-        case "/$script/" in
-          */omp/*) echo "comm omp"; return ;;
-        esac
-      fi
-      ;;
     node*|python*)
       # Bare interpreter: match the harness name in its script path.
       args=$(ps -o args= -p "$pid" 2>/dev/null)
@@ -305,8 +321,9 @@ harness_process_verdict() {  # <pid>
 # nothing when the walk finds none. The nearest match wins, so a worker nested
 # inside another harness resolves to its own harness.
 harness_ancestry() {  # [<pid>]
-  local pid=${1:-$$} verdict
-  for _ in 1 2 3 4 5 6 7 8; do
+  local pid=${1:-$$} verdict hop=0
+  while [ "$hop" -lt "$HARNESS_ANCESTRY_HOPS" ]; do
+    hop=$((hop + 1))
     verdict=$(harness_process_verdict "$pid")
     [ -z "$verdict" ] || { echo "$verdict"; return; }
     pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
@@ -326,8 +343,8 @@ harness_ancestry() {  # [<pid>]
 # Print the pids on the UPWARD path between the deepest descendant of <root> and
 # <root> itself, deepest first. Optional <eligible-leaf-pid> values restrict which
 # descendants may be chosen as that deepest one; with none given every descendant
-# is eligible. Bounded to the same eight levels harness_ancestry climbs, so a deep
-# or pathological tree cannot make this walk unbounded.
+# is eligible. Limit the search to HARNESS_ANCESTRY_HOPS edges below the root
+# so a deep or pathological tree cannot make this walk unbounded.
 process_descent_path() {  # <root> [<eligible-leaf-pid>...]
   local root=${1:-$$} eligible any hit pairs frontier next pid child parent verdict
   local parents='' depth=0 best best_depth=0 best_strength='' hops=0
@@ -339,7 +356,7 @@ process_descent_path() {  # <root> [<eligible-leaf-pid>...]
   pairs=$(ps -eo pid=,ppid= 2>/dev/null) || { printf '%s\n' "$root"; return 0; }
   best=$root
   frontier=$root
-  while [ -n "$frontier" ] && [ "$depth" -lt 8 ]; do
+  while [ -n "$frontier" ] && [ "$depth" -lt "$HARNESS_ANCESTRY_HOPS" ]; do
     next=
     for pid in $frontier; do
       while read -r child parent; do
@@ -381,7 +398,7 @@ EOF
   done
 
   pid=$best
-  while [ -n "$pid" ] && [ "$hops" -le 8 ]; do
+  while [ -n "$pid" ] && [ "$hops" -le "$HARNESS_ANCESTRY_HOPS" ]; do
     printf '%s\n' "$pid"
     [ "$pid" != "$root" ] || break
     parent=
@@ -442,7 +459,7 @@ supervision_primary_pin() {
   local pin=${FM_SUPERVISION_PRIMARY_HARNESS:-}
   [ "${FM_SUPERVISION_ACTOR:-}" = branch ] && [ -n "$pin" ] || return 0
   case "$pin" in
-    claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy|devin|commandcode|polytoken|cortex)
+    claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy|devin|commandcode|polytoken|cortex|hermes)
       printf '%s\n' "$pin"
       ;;
     *)
