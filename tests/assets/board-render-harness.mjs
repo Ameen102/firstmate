@@ -4,7 +4,7 @@
 //
 // Usage: node board-render-harness.mjs <built-board.html>
 // Prints one JSON document:
-//   { stats:[{n,label}], underway:[{title,sub,badges}],
+//   { stats:[{n,label}], captains_call:[text], underway:[{title,sub,badges}],
 //     charted:[{title,sub,badges,pickable}], empty, more, error,
 //     lanes:[{name,repo,linear_href,step,badges,age,pr_href,dots,open,child,attention}],
 //     lanes_hidden, underway_hidden }
@@ -29,6 +29,13 @@ class Node {
     this.classList = {
       add: (c) => { this.className = (this.className + " " + c).trim(); },
       contains: (c) => this.className.split(/\s+/).includes(c),
+      toggle: (c, force) => {
+        const classes = new Set(this.className.split(/\s+/).filter(Boolean));
+        const enabled = force ?? !classes.has(c);
+        if (enabled) classes.add(c); else classes.delete(c);
+        this.className = [...classes].join(" ");
+        return enabled;
+      },
     };
   }
   get textContent() {
@@ -114,6 +121,9 @@ const rowsOf = (container) =>
 
 const uw = byId.get("bb-underway") || new Node("div");
 const underway = rowsOf(uw);
+const captains_call = (byId.get("bb-call") || new Node("div")).children
+  .filter((n) => n.className.split(/\s+/).includes("bb-decision"))
+  .map((n) => n.textContent);
 
 const ch = byId.get("bb-charted") || new Node("div");
 const charted = rowsOf(ch);
@@ -147,7 +157,7 @@ const lanes = lanesBox.children
 
 process.stdout.write(
   JSON.stringify({
-    stats, underway, charted, empty, more, error: errorText, lanes,
+    stats, captains_call, underway, charted, empty, more, error: errorText, lanes,
     lanes_hidden: byId.get("bb-lanes-section")?.hidden ?? true,
     underway_hidden: byId.get("bb-underway-section")?.hidden ?? false,
   }) + "\n");

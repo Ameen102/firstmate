@@ -102,6 +102,9 @@
 # that date with a UTC timestamp) the template orders the section by, newest
 # first; a row with no comparable date keeps its payload order after every dated
 # row. Anything else in that field refuses rather than sorting on garbage.
+# A Charted Next row's `title` and `reason` are the full, untruncated text -
+# the composer fills them from the snapshot's `--fields gate-text` columns -
+# and the template wraps them rather than clipping either one.
 #
 # The optional `lanes` array is the swimlane view, copied verbatim from
 # `bin/fm-bearings-snapshot.sh --fields lanes`, whose header owns each row's
