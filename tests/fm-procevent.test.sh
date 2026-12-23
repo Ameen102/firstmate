@@ -1215,7 +1215,7 @@ assert_confirmation_leaves_lock_free() {  # <home> <source-id> <description> <fm
   done
   touch "$STALL_RELEASE"
   wait "$pid" || fail "a launch held only by a slow runner was not confirmed: $description"
-  [ "$touched" -eq 0 ] || fail "confirmation took the source lock before any claim existed: $description"
+  [ "$touched" -eq 0 ] || fail "confirmation took the source lock while the launched runner waited to claim it: $description"
   pe "$home" retire "$id" >/dev/null
 }
 HLOCKFREE="$TMP_ROOT/hlockfree"; new_home "$HLOCKFREE"
@@ -1225,6 +1225,20 @@ assert_confirmation_leaves_lock_free "$HLOCKFREE" lockfree-src "ensure-listening
 pe_register "$HLOCKFREE" lavish lockfree-src -- "$BLOCKER" "$LOCKFREE_TRIGGER" "lockfree payload" >/dev/null
 assert_confirmation_leaves_lock_free "$HLOCKFREE" lockfree-src "reconcile" reconcile
 pass "confirming a launch leaves the source lock free until a claim exists"
+# A re-arm finds the previous generation's claim file still on disk after its
+# listener ended. ensure-listening must not keep taking the lock over that
+# leftover once it has launched the replacement runner, or the runner can miss
+# the confirm window and arm reports a listening board as not running.
+pe_register "$HLOCKFREE" lavish lockfree-src -- "$BLOCKER" "$LOCKFREE_TRIGGER" "lockfree payload" >/dev/null
+sleep 0 &
+lockfree_dead_pid=$!
+wait "$lockfree_dead_pid" 2>/dev/null || true
+printf '%s\n%s\ndead-token\ndead-identity\n' "$HLOCKFREE" "$lockfree_dead_pid" \
+  > "$FM_PROCEVENT_CLAIM_ROOT/lockfree-src.claim"
+chmod 0600 "$FM_PROCEVENT_CLAIM_ROOT/lockfree-src.claim"
+assert_confirmation_leaves_lock_free "$HLOCKFREE" lockfree-src \
+  "ensure-listening over a dead generation's leftover claim" ensure-listening lockfree-src
+pass "confirming a launch over a dead generation's leftover claim leaves the source lock free"
 
 # --- end-user-aligned regression: an orphaned capture keeps its owner ---------
 # An unacknowledged capture belongs to whoever it was routed to. Retiring the

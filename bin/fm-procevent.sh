@@ -2115,9 +2115,15 @@ cmd_ensure_listening() {
   fi
   deadline=$((SECONDS + 10#$window + 1))
   while :; do
-    listening=0
-    generation_is_listening "$id" "$identity" || listening=$?
-    [ "$listening" -ne 0 ] || return 0
+    # Once this call has launched a runner, stop taking the source lock: that
+    # runner needs the lock to claim, and a dead generation's leftover claim
+    # file would otherwise keep this loop polling it until the window ends.
+    # The launch stamp below is the lock-free proof the runner claimed.
+    if [ "$started_once" -eq 0 ]; then
+      listening=0
+      generation_is_listening "$id" "$identity" || listening=$?
+      [ "$listening" -ne 0 ] || return 0
+    fi
     mark=
     if stamp=$(fm_procevent_launch_floor_stamp_path "$STATE" "$id" "$identity"); then
       mark=$(cat -- "$stamp" 2>/dev/null || true)
